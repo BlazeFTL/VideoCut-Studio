@@ -425,7 +425,7 @@ fun MainDashboardScreen(
             NavigationTab.JOIN_VIDEO -> "0/${joinVideosList.size.coerceAtLeast(1)} Files Converted"
             else -> "0/1 Files Converted"
         },
-        videoItem = selectedVideo ?: joinVideosList.firstOrNull(),
+        videoItem = if (activeTab == NavigationTab.JOIN_VIDEO) joinVideosList.firstOrNull() else selectedVideo,
         onCancel = { viewModel.cancelCurrentProcessing() }
     )
 }

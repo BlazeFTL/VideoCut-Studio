@@ -42,6 +42,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -104,6 +108,8 @@ fun VideoPlayerView(
             exoPlayer.release()
         }
     }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { exoPlayer.pause() }
 
     var isFullscreen by remember { mutableStateOf(false) }
 
@@ -193,11 +199,11 @@ private fun VideoPlayerContent(
     flipVertical: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    var isPlaying by remember { mutableStateOf(exoPlayer.isPlaying) }
-    var currentPositionMs by remember { mutableLongStateOf(exoPlayer.currentPosition) }
+    var isPlaying by remember(exoPlayer) { mutableStateOf(exoPlayer.isPlaying) }
+    var currentPositionMs by remember(exoPlayer) { mutableLongStateOf(exoPlayer.currentPosition) }
 
-    var detectedWidth by remember { mutableStateOf(videoWidth) }
-    var detectedHeight by remember { mutableStateOf(videoHeight) }
+    var detectedWidth by remember(exoPlayer) { mutableStateOf(videoWidth) }
+    var detectedHeight by remember(exoPlayer) { mutableStateOf(videoHeight) }
 
     var isLandscapeRotated by remember { mutableStateOf(false) }
 
@@ -285,14 +291,17 @@ private fun VideoPlayerContent(
         }
     }
 
-    LaunchedEffect(isPlaying) {
+    val loopStartMs by rememberUpdatedState(startMs)
+    val loopEndMs by rememberUpdatedState(effectiveEndMs)
+
+    LaunchedEffect(exoPlayer, isPlaying) {
         while (isPlaying) {
             delay(100)
             if (!isSeeking && exoPlayer.playbackState == Player.STATE_READY) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                if (effectiveEndMs > startMs && pos >= effectiveEndMs - 50L) {
+                if (loopEndMs > loopStartMs && pos >= loopEndMs - 50L) {
                     if (System.currentTimeMillis() >= ignoreEndLoopUntilMs) {
-                        performManualSeek(startMs)
+                        performManualSeek(loopStartMs)
                     }
                 } else {
                     currentPositionMs = pos
@@ -360,15 +369,17 @@ private fun VideoPlayerContent(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        android.view.TextureView(ctx).apply {
-                            exoPlayer.setVideoTextureView(this)
-                        }
-                    },
-                    update = { _ -> },
-                    modifier = Modifier.fillMaxSize()
-                )
+                // Recreate the surface for each new player, else a changed video stays black.
+                key(exoPlayer) {
+                    AndroidView(
+                        factory = { ctx ->
+                            android.view.TextureView(ctx).apply {
+                                exoPlayer.setVideoTextureView(this)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
 
             if (isBuffering) {

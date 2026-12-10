@@ -7,6 +7,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,11 +30,23 @@ class MainActivity : ComponentActivity() {
         mainViewModel.loadDeviceVideos()
     }
 
+    private val deleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) mainViewModel.loadDeviceVideos()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         requestStoragePermissionsIfNeeded()
+
+        lifecycleScope.launch {
+            mainViewModel.deleteRequest.collect {
+                deleteLauncher.launch(IntentSenderRequest.Builder(it).build())
+            }
+        }
 
         setContent {
             val currentTheme by mainViewModel.currentTheme.collectAsStateWithLifecycle()
@@ -57,7 +72,7 @@ class MainActivity : ComponentActivity() {
             required.add(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             required.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
                 required.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }

@@ -1,18 +1,22 @@
 name: Build APK
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
+      bump_version:
+        description: Bump version (1.0.9 -> 1.1.0)
+        type: boolean
+        default: false
+      optimize:
+        description: Reduce APK size (R8, resources, images, libs)
+        type: boolean
+        default: true
       release:
         description: Create GitHub release
         type: boolean
         default: false
-      tag:
-        description: Release tag (empty = v<run number>)
-        type: string
-        default: ""
       prerelease:
         description: Mark as pre-release
         type: boolean
@@ -21,156 +25,137 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      OPTIMIZE: ${{ github.event_name != 'workflow_dispatch' || inputs.optimize }}
+      REPO_NAME: ${{ github.event.repository.name }}
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Accept Android SDK Licenses & Install Platforms
+      - name: Install Android SDK packages
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" || true
+          "$SDKM" "platforms;android-36" "build-tools;35.0.0" || true
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
-      - name: Patch build.gradle.kts
-        run: |
-          python3 - <<'EOF'
-          import re
-          with open('app/build.gradle.kts', 'r') as f:
-              content = f.read()
-
-          splits = '''
-              splits {
-                  abi {
-                      isEnable = true
-                      reset()
-                      include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
-                      isUniversalApk = true
-                  }
-              }
-          '''
-          if 'splits {' not in content:
-              content = re.sub(r'(android\s*\{)', r'\1\n' + splits, content, count=1)
-
-          with open('app/build.gradle.kts', 'w') as f:
-              f.write(content)
-          EOF
-
-      - name: Prepare environment and keystore
-        run: |
-          touch .env
-          touch .env.example
-          touch app/proguard-rules.pro
-          if [ ! -s debug.keystore ]; then
-            if [ -s debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              echo "::error::debug.keystore.base64 missing. Refusing to sign with a random key."
-              exit 1
-            fi
-          fi
-          keytool -list -keystore debug.keystore -storepass android | grep -E "Keystore type|SHA-256"
-
-      - name: Build Debug APK
-        run: |
-          if command -v gradle >/dev/null 2>&1; then
-            gradle assembleDebug --stacktrace
-          else
-            chmod +x gradlew 2>/dev/null || true
-            ./gradlew assembleDebug --stacktrace
-          fi
-
-      - name: Rename APKs by ABI
+      - name: Resolve version
         env:
-          REPO_NAME: ${{ github.event.repository.name }}
+          BUMP: ${{ inputs.bump_version }}
+        run: |
+          IFS=. read -r A B C < <(sed -n 's/^VERSION_NAME=//p' version.properties | tr -d '\r')
+          if [ "$BUMP" = "true" ]; then
+            C=$((C+1))
+            if [ "$C" -gt 9 ]; then C=0; B=$((B+1)); fi
+            if [ "$B" -gt 9 ]; then B=0; A=$((A+1)); fi
+            echo "VERSION_NAME=$A.$B.$C" > version.properties
+          fi
+          echo "VERSION=$A.$B.$C" >> "$GITHUB_ENV"
+          echo "### Version $A.$B.$C" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Optimize images
+        if: env.OPTIMIZE == 'true'
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          for p in Path('app/src/main/res').glob('drawable*/*'):
+              if p.suffix.lower() not in ('.jpg', '.jpeg', '.png') or p.name.endswith('.9.png'):
+                  continue
+              im = Image.open(p)
+              im.thumbnail((432, 432))
+              im.save(p.with_suffix('.webp'), 'WEBP', quality=85, method=6)
+              p.unlink()
+          PY
+
+      - name: Build APK
+        run: gradle assembleRelease -Poptimize="$OPTIMIZE" --stacktrace
+
+      - name: Collect and verify APKs
         run: |
           mkdir -p output
-          shopt -s nullglob
-          apks=(app/build/outputs/apk/debug/*.apk)
-          if [ ${#apks[@]} -eq 0 ]; then
-            echo "No APKs found in app/build/outputs/apk/debug/"
-            exit 1
-          fi
-          for apk in "${apks[@]}"; do
-            base=$(basename "$apk")
-            if [[ "$base" =~ app-(.*)-debug\.apk ]]; then
-              abi="${BASH_REMATCH[1]}"
-            else
-              abi="universal"
-            fi
-            echo "Copying $apk to output/${REPO_NAME}-${abi}.apk"
-            cp "$apk" "output/${REPO_NAME}-${abi}.apk"
+          for apk in app/build/outputs/apk/release/*.apk; do
+            abi=$(basename "$apk" .apk)
+            abi=${abi#app-}
+            abi=${abi%-release}
+            cp "$apk" "output/${REPO_NAME}-v${VERSION}-${abi}.apk"
           done
+          EXPECT=$(keytool -list -v -keystore debug.keystore -storepass android | awk '/SHA256:/{print $2; exit}' | tr -d ':' | tr 'A-F' 'a-f')
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for f in output/*.apk; do
+            "$SIGNER" verify --print-certs "$f" | grep -qi "SHA-256 digest: $EXPECT" || { echo "::error::Wrong signature: $f"; exit 1; }
+          done
+          ls -lh output | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload armeabi-v7a
-        uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@v7
         with:
-          path: output/${{ github.event.repository.name }}-armeabi-v7a.apk
+          path: output/*-arm64-v8a.apk
           archive: false
-          if-no-files-found: ignore
-
-      - name: Upload arm64-v8a
-        uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@v7
         with:
-          path: output/${{ github.event.repository.name }}-arm64-v8a.apk
+          path: output/*-armeabi-v7a.apk
           archive: false
-          if-no-files-found: ignore
-
-      - name: Upload x86
-        uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@v7
         with:
-          path: output/${{ github.event.repository.name }}-x86.apk
+          path: output/*-universal.apk
           archive: false
-          if-no-files-found: ignore
-
-      - name: Upload x86_64
-        uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@v7
         with:
-          path: output/${{ github.event.repository.name }}-x86_64.apk
+          path: output/*-x86.apk
           archive: false
-          if-no-files-found: ignore
-
-      - name: Upload Universal APK
-        uses: actions/upload-artifact@v7
-        if: always()
+      - uses: actions/upload-artifact@v7
         with:
-          path: output/${{ github.event.repository.name }}-universal.apk
+          path: output/*-x86_64.apk
           archive: false
-          if-no-files-found: ignore
 
-      - name: Create GitHub Release
-        if: github.event_name == 'workflow_dispatch' && inputs.release
+      - name: Commit version bump
+        if: inputs.bump_version
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.properties
+          git commit -m "chore: bump version to $VERSION"
+          git pull --rebase --autostash origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Create release with changelog
+        if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          TAG="${INPUT_TAG:-v${{ github.run_number }}}"
-          FLAGS=()
-          if [ "$PRERELEASE" = "true" ]; then FLAGS+=(--prerelease); fi
+          TAG="v$VERSION"
+          PREV=$(git describe --tags --abbrev=0 --exclude "$TAG" HEAD 2>/dev/null || true)
+          {
+            echo "## Changes"
+            git log --no-merges -n 100 --pretty='- %s (%h)' ${PREV:+$PREV..HEAD} | grep -v '^- chore: bump version' || echo "- Rebuild"
+            if [ -n "$PREV" ]; then
+              printf '\n<details><summary>Changed files</summary>\n\n'
+              git diff --name-only "$PREV" HEAD | sed 's/^/- /'
+              printf '\n</details>\n\n**Full diff:** %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREV" "$TAG"
+            fi
+            printf '\n**Download:** arm64-v8a for most phones.\n'
+          } > notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" output/*.apk --clobber
+            gh release edit "$TAG" --notes-file notes.md --prerelease="$PRERELEASE"
           else
-            gh release create "$TAG" output/*.apk \
-              --target "${{ github.sha }}" \
-              --title "$TAG" \
-              --generate-notes \
-              "${FLAGS[@]}"
+            gh release create "$TAG" output/*.apk --target "$(git rev-parse HEAD)" --title "$TAG" --notes-file notes.md --prerelease="$PRERELEASE"
           fi

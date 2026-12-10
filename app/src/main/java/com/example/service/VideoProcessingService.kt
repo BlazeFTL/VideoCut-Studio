@@ -35,6 +35,8 @@ class VideoProcessingService : Service() {
         @Volatile
         private var isServiceRunning: Boolean = false
 
+        private var lastUpdate = ""
+
         fun startProcessing(
             context: Context,
             title: String = "Processing Video...",
@@ -42,6 +44,7 @@ class VideoProcessingService : Service() {
             progress: Int = 0,
             enableWakeLock: Boolean = true
         ) {
+            lastUpdate = ""
             val intent = Intent(context, VideoProcessingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title)
@@ -63,6 +66,10 @@ class VideoProcessingService : Service() {
 
         fun updateProgress(context: Context, status: String, progress: Int) {
             if (!isServiceRunning) return
+            // Android drops rapid notification updates, so send only real changes.
+            val key = "$status|$progress"
+            if (key == lastUpdate) return
+            lastUpdate = key
             val intent = Intent(context, VideoProcessingService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_STATUS, status)
@@ -114,7 +121,7 @@ class VideoProcessingService : Service() {
                         PowerManager.PARTIAL_WAKE_LOCK,
                         "VideoCutStudio:ProcessingWakeLock"
                     ).apply {
-                        acquire(30 * 60 * 1000L) // 30 mins timeout max
+                        acquire(6 * 60 * 60 * 1000L) // long encodes
                     }
                 }
 

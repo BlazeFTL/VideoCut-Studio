@@ -221,6 +221,14 @@ object VideoProcessor {
                     retriever.frameAtTime
                 } catch (_: Exception) { null }
 
+            // Full-size frames exhaust memory when many videos are listed
+            thumbnail = thumbnail?.let { b ->
+                val s = 320f / maxOf(b.width, b.height)
+                if (s < 1f) Bitmap.createScaledBitmap(
+                    b, (b.width * s).toInt().coerceAtLeast(1), (b.height * s).toInt().coerceAtLeast(1), true
+                ) else b
+            }
+
             // Resolve size & path if possible
             if (uri.scheme == "file" || uri.scheme == null) {
                 val file = File(uri.path ?: "")
@@ -587,6 +595,7 @@ object VideoProcessor {
                 }
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "FFmpeg processing failed with exception: ${t.message}", t)
             if (outputFile.exists()) outputFile.delete()
             return@withContext false
@@ -597,6 +606,9 @@ object VideoProcessor {
             tempInputFile?.let {
                 if (it.exists()) it.delete()
             }
+            context.cacheDir.listFiles { _, name ->
+                name.startsWith("temp_ffmpeg_seg_") || name.startsWith("concat_list_")
+            }?.forEach { it.delete() }
         }
     }
 
@@ -714,24 +726,26 @@ object VideoProcessor {
                 }
             }
 
-            val transformer = Transformer.Builder(context)
-                .experimentalSetMp4EditListTrimEnabled(true)
-                .addListener(listener)
-                .build()
-
-            transformer.start(composition, createdTempFile.absolutePath)
-
-            val progressHolder = ProgressHolder()
-            while (exportDeferred.isActive) {
-                val state = transformer.getProgress(progressHolder)
-                if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                    val p = (progressHolder.progress / 100f).coerceIn(0f, 0.98f)
-                    onProgress(p)
+            // Transformer must be built, started and polled on one Looper thread
+            val success = withContext(Dispatchers.Main) {
+                val transformer = Transformer.Builder(context)
+                    .experimentalSetMp4EditListTrimEnabled(true)
+                    .addListener(listener)
+                    .build()
+                transformer.start(composition, createdTempFile.absolutePath)
+                try {
+                    val progressHolder = ProgressHolder()
+                    while (exportDeferred.isActive) {
+                        if (transformer.getProgress(progressHolder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                            onProgress((progressHolder.progress / 100f).coerceIn(0f, 0.98f))
+                        }
+                        delay(100)
+                    }
+                    exportDeferred.await()
+                } finally {
+                    if (!exportDeferred.isCompleted) transformer.cancel()
                 }
-                delay(100)
             }
-
-            val success = exportDeferred.await()
             if (success && createdTempFile.exists() && createdTempFile.length() > 0) {
                 onProgress(0.98f)
                 outputFile.parentFile?.mkdirs()
@@ -745,8 +759,9 @@ object VideoProcessor {
                 false
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error running Transformer process", e)
             try { createdTempFile.delete() } catch (_: Exception) {}
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.e(TAG, "Error running Transformer process", e)
             false
         }
     }
@@ -1392,6 +1407,29 @@ object VideoProcessor {
         tempFile
     }
 
+    private fun streamSignature(file: File): String {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            val keys = listOf(
+                MediaFormat.KEY_WIDTH, MediaFormat.KEY_HEIGHT, "rotation-degrees",
+                MediaFormat.KEY_SAMPLE_RATE, MediaFormat.KEY_CHANNEL_COUNT
+            )
+            (0 until extractor.trackCount).mapNotNull { i ->
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) null
+                else mime + keys.joinToString(",") { k ->
+                    if (format.containsKey(k)) format.getInteger(k).toString() else ""
+                }
+            }.joinToString(";")
+        } catch (_: Exception) {
+            file.absolutePath
+        } finally {
+            extractor.release()
+        }
+    }
+
     /**
      * Joins multiple videos together into a single video file.
      * If isFastMerge is true, uses fast stream concatenation.
@@ -1426,7 +1464,8 @@ object VideoProcessor {
             val totalDurationMs = videoItems.sumOf { it.durationMs }.coerceAtLeast(1000L)
 
             // 1. Attempt Fast Concat if requested and all formats are identical
-            if (isFastMerge) {
+            // Stream copy "succeeds" but breaks playback if codecs or audio layouts differ
+            if (isFastMerge && resolvedFiles.map { streamSignature(it) }.distinct().size == 1) {
                 val concatListFile = File(context.cacheDir, "join_concat_${System.currentTimeMillis()}.txt")
                 tempFilesToClean.add(concatListFile)
                 concatListFile.bufferedWriter().use { writer ->

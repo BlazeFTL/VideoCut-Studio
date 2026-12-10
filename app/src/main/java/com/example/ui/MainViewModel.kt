@@ -267,9 +267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopBackgroundServiceIfNeeded() {
-        if (_enableForegroundService.value) {
-            VideoProcessingService.stopProcessing(getApplication())
-        }
+        VideoProcessingService.stopProcessing(getApplication())
     }
 
     // Processing State
@@ -308,6 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        VideoProcessingService.stopProcessing(getApplication())
         try {
             getApplication<Application>().contentResolver.unregisterContentObserver(mediaObserver)
         } catch (_: Exception) {}
@@ -328,7 +327,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _previewVideoUri.value = uri
     }
 
+    private var loadJob: kotlinx.coroutines.Job? = null
+
     fun selectVideoUri(uri: Uri) {
+        loadJob?.cancel()
         _timelineThumbnails.value = emptyList()
         _multiPartSegments.value = emptyList()
         _rotateParts.value = emptyList()
@@ -352,7 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             width = 1280,
             height = 720
         )
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             _statusMessage.value = "Loading video details..."
             val item = VideoProcessor.getVideoMetadata(getApplication(), uri)
             _selectedVideo.value = item
@@ -574,7 +576,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         operationType = "MULTI_CUT",
                         originalSizeBytes = origSize,
                         outputSizeBytes = outputSize,
-                        durationMs = video.durationMs,
+                        durationMs = VideoProcessor.getVideoMetadata(getApplication(), Uri.fromFile(outputFile)).durationMs,
                         resolution = "${video.width}x${video.height}",
                         details = detailsStr
                     )
@@ -681,14 +683,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Join Video Actions
     fun addJoinVideoUris(uris: List<Uri>) {
         viewModelScope.launch {
-            val newList = _joinVideosList.value.toMutableList()
-            for (uri in uris) {
-                if (newList.none { it.uri == uri }) {
-                    val metadata = VideoProcessor.getVideoMetadata(getApplication(), uri)
-                    newList.add(metadata)
-                }
-            }
-            _joinVideosList.value = newList
+            val added = uris.distinct()
+                .filter { uri -> _joinVideosList.value.none { it.uri == uri } }
+                .map { VideoProcessor.getVideoMetadata(getApplication(), it) }
+            _joinVideosList.value = (_joinVideosList.value + added).distinctBy { it.uri }
             applyJoinSort(_joinSortOption.value)
         }
     }
@@ -786,7 +784,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         outputSizeBytes = outputSize,
                         durationMs = totalDuration,
                         resolution = resolvedRes,
-                        details = "Joined ${videos.size} videos in ${elapsedSecStr}s (${if (isFastMerge) "Fast Merge" else "Re-encode"})"
+                        details = "Joined ${videos.size} videos in ${elapsedSecStr}s"
                     )
                 )
 
@@ -998,12 +996,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _mediaSortType.value = sortType
     }
 
+    private val _deleteRequest = MutableSharedFlow<android.content.IntentSender>()
+    val deleteRequest = _deleteRequest.asSharedFlow()
+
     fun deleteDeviceMediaVideo(video: VideoProcessor.DeviceMediaVideo) {
         viewModelScope.launch {
             val deleted = VideoProcessor.deleteVideoFile(getApplication(), video)
             if (deleted) {
                 _userMessage.emit("Deleted ${video.title}")
                 loadDeviceVideos()
+            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                // Android 11+ needs user consent to delete files owned by other apps.
+                try {
+                    val request = android.provider.MediaStore.createDeleteRequest(
+                        getApplication<Application>().contentResolver, listOf(video.uri)
+                    )
+                    _deleteRequest.emit(request.intentSender)
+                } catch (_: Exception) {
+                    _userMessage.emit("Failed to delete ${video.title}")
+                }
             } else {
                 _userMessage.emit("Failed to delete ${video.title}")
             }
